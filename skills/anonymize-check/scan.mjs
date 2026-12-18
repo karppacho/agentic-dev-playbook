@@ -15,9 +15,13 @@ const signatures = [
   ['jwt', /\beyJ[\w-]{5,}\.[\w-]{2,}\.[\w-]{4,}/u],
 ];
 
+// Исключается только часть URL перед хостом. Почта в пути или параметрах проверяется.
+const urlUserInfo = /\b[a-z][a-z\d+.-]*:\/\/([^/?#@\s"'<>]+)@/giu;
+
 function hasEmail(line) {
   const pattern = /[\p{L}\d._%+'-]@((?:[\p{L}\d-]+\.)+[\p{L}]{2,})/giu;
   for (const [, host] of line.matchAll(pattern)) {
+    if (host.toLowerCase() === 'users.noreply.github.com') continue;
     if (!/^(?:[\p{L}\d-]+\.)*example\.[\p{L}]{2,}$/iu.test(host)) return true;
   }
   return false;
@@ -28,8 +32,13 @@ function hasPhone(line) {
   const text = line
     .replace(/(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?!\d)/gu, '|')
     .replace(/\b\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d)?)?\b/gu, '|');
-  const pattern = /(?<![\p{L}\d_])\+?\d(?:[ \t().-]{0,3}\d){9,14}(?![\p{L}\d_])/gu;
-  return pattern.test(text);
+  const pattern = /(?<![\p{L}\d_+])(?:\+\d|8)(?:[ \t\u00a0\u202f()-]{0,3}\d){9,14}(?![\p{L}\d_])/gu;
+  for (const [number] of text.matchAll(pattern)) {
+    if (/^\+7\d{10}$/u.test(number)) return true;
+    // У координат SVG подряд идут группы из одной цифры, разделённые пробелами.
+    if (/[\s()-]/u.test(number) && /\d{2}/u.test(number) && !/\d(?:[ -]\d){5}(?!\d)/u.test(number)) return true;
+  }
+  return false;
 }
 
 function publicIPv4(ip) {
@@ -41,13 +50,15 @@ function publicIPv4(ip) {
 }
 
 function hasPublicIP(line) {
-  for (const [ip] of line.matchAll(/(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?!\d|\.\d)/gu)) {
+  // Версия браузера в User-Agent имеет тот же вид, что и IPv4.
+  for (const [ip] of line.matchAll(/(?<!Chrome\/|[\d.])(?:\d{1,3}\.){3}\d{1,3}(?!\d|\.\d)/giu)) {
     if (isIP(ip) === 4 && publicIPv4(ip)) return true;
   }
   // В записи ::ffff: с точками IPv4 уже проверен выше.
   const text = line.replace(/::ffff:(?:\d{1,3}\.){3}\d{1,3}/giu, '|');
-  for (const [candidate] of text.matchAll(/(?<![a-f\d:])[a-f\d:]{2,39}(?![a-f\d:])/giu)) {
-    if (!candidate.includes(':') || isIP(candidate) !== 6) continue;
+  // Граница по целому слову исключает обрыв имени SQL-типа, например ::date.
+  for (const [candidate] of text.matchAll(/(?<![\p{L}\p{N}_:])[a-f\d:]{2,39}(?![\p{L}\p{N}_:])/giu)) {
+    if (!candidate.includes(':') || candidate === '::' || isIP(candidate) !== 6) continue;
     const ip = new URL('http://[' + candidate + ']').hostname.slice(1, -1);
     if (ip === '::' || ip === '::1' || /^(?:f[cd]|fe[89ab]|2001:db8:|3fff:(?::|[\da-f]{1,3}:))/u.test(ip)) continue;
     if (ip.startsWith('::ffff:')) {
@@ -68,7 +79,15 @@ function classify(line, words) {
     const lower = line.normalize('NFC').toLowerCase();
     if (words.some(word => lower.includes(word))) types.push('forbidden-word');
   }
-  if (line.includes('@') && hasEmail(line)) types.push('email');
+  if (line.includes('@')) {
+    let password = false;
+    const text = line.replace(urlUserInfo, (_, userInfo) => {
+      if (/:./u.test(userInfo)) password = true;
+      return ' ';
+    });
+    if (password) types.push('credentials-in-url');
+    if (hasEmail(text)) types.push('email');
+  }
   if (/\d/u.test(line) && hasPhone(line)) types.push('phone');
   if (/[.:]/u.test(line) && hasPublicIP(line)) types.push('ip');
   for (const [type, pattern] of signatures) {

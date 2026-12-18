@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { clean, email, marker, samples } from './fixtures/synthetic.mjs';
+import { casts, clean, email, marker, noReply, nonPhones, samples, urlWithPassword } from './fixtures/synthetic.mjs';
 
 const script = fileURLToPath(new URL('./scan.mjs', import.meta.url));
 
@@ -48,6 +48,48 @@ for (const [i, [type, value]] of samples.entries()) {
     assert.ok(!(stdout + stderr).includes(value), 'Нельзя печатать найденное значение');
   });
 }
+
+test('числа без оформления, метки времени и константы не считаются телефонами', t => {
+  const { write, scan } = fixture(t);
+  write('export.txt', nonPhones.join('\n'));
+  scan(0);
+});
+
+test('приведение типов PostgreSQL не считается IPv6, соседний адрес виден', t => {
+  const { write, scan } = fixture(t);
+  write('query.sql', casts.join('\n'));
+  scan(0);
+  const ip = samples.find(([type, value]) => type === 'ip' && value.startsWith('2001:'))[1];
+  write('query.sql', casts[0] + ' -- [' + ip + ']');
+  assert.match(scan(1).stdout, /^query\.sql:1: ip$/m);
+});
+
+test('пароль в URL отмечается отдельно от почты, адрес в параметре остаётся видимым', t => {
+  const { write, scan } = fixture(t);
+  const shortHost = urlWithPassword.replace('files.example.invalid', 'host');
+  write('links.md', [urlWithPassword, urlWithPassword + '?to=' + email, shortHost].join('\n'));
+  const { stdout, stderr } = scan(1);
+  assert.match(stdout, /^links\.md:1: credentials-in-url$/m);
+  assert.doesNotMatch(stdout, /:1: email/);
+  assert.match(stdout, /^links\.md:2: email$/m);
+  assert.match(stdout, /^links\.md:3: credentials-in-url$/m);
+  assert.doesNotMatch(stdout, /:3: email/);
+  assert.ok(!(stdout + stderr).includes('user:pass'));
+});
+
+test('исключение GitHub noreply действует для текста, автора и коммитера только на точном домене', t => {
+  const { git, env, write, commit, scan } = fixture(t);
+  git('init', '-q', '-b', 'main');
+  env.GIT_AUTHOR_EMAIL = env.GIT_COMMITTER_EMAIL = noReply;
+  write('authors.txt', noReply.toUpperCase());
+  commit();
+  scan(0);
+  write('authors.txt', noReply + '.invalid\n' + noReply + ' ' + email);
+  const { stdout } = scan(1);
+  assert.match(stdout, /^authors\.txt:1: email$/m);
+  assert.match(stdout, /^authors\.txt:2: email$/m);
+  assert.doesNotMatch(stdout, /git:/);
+});
 
 test('чистые файлы и история: документационные и локальные адреса допустимы', t => {
   const { write, git, commit, scan } = fixture(t);
